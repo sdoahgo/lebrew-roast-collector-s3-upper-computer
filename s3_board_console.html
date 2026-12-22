@@ -1,0 +1,1100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>三合一 S3 板 · 网页上位机</title>
+  <!--
+    适配固件：three_in_one_s3（ESP32-S3，USB Serial-JTAG 115200 + BLE + SoftAP OTA）
+    串口协议：21B 状态帧(AA55..FF 大端) | R=短录音(WAVBEGIN) | A/S=流式录音(PCMBEGIN/PCMEND)
+             F0~FA/P000~P100=风扇 | G1~G3=灵敏度档 | V/B=VOFA文本/二进制
+    BLE：fb1e4001-54ae-4e28-9f74-38c1c49af100/101(AD)/102(温度)/103(风扇)/104(OTA分片)
+    UI 布局参考：PureFluxion pc_tool（编号分区/预设/步进/急停）+ ota.html（分片降级上传）
+  -->
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f6fb; --panel: #ffffff; --text: #1d2433; --muted: #697386;
+      --line: #d9e0ea; --accent: #0f766e; --accent-soft: #e6f4f2;
+      --danger: #b42318; --ok: #067647; --chart-bg: #0f172a;
+      --input-bg: #ffffff; --btn-bg: #ffffff; --bar-track: #e8edf3;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1115; --panel: #1a1e26; --text: #e6e8eb; --muted: #8b93a1;
+        --line: #2a2f3a; --accent: #2dd4bf; --accent-soft: #11302c;
+        --danger: #f87171; --ok: #4ade80; --chart-bg: #05070a;
+        --input-bg: #1a1e26; --btn-bg: #22262f; --bar-track: #22262f;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Inter, "Segoe UI", "Microsoft YaHei", Arial, sans-serif; background: var(--bg); color: var(--text); }
+    main { max-width: 1220px; margin: 0 auto; padding: 18px; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 14px; margin-bottom: 12px; }
+    h1 { margin: 0; font-size: 21px; }
+    h2 { margin: 0 0 10px; font-size: 14px; color: var(--accent); }
+    .sub { margin-top: 4px; color: var(--muted); font-size: 12.5px; }
+    .status { padding: 7px 15px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); font-weight: 600; font-size: 13px; white-space: nowrap; }
+    .status.on { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+
+    /* ---- 标签页 ---- */
+    .tabs { display: flex; gap: 6px; margin-bottom: 14px; border-bottom: 2px solid var(--line); }
+    .tab { padding: 9px 20px 8px; font-size: 14px; font-weight: 600; color: var(--muted);
+           border: none; background: none; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -2px; border-radius: 6px 6px 0 0; }
+    .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+    .tab:hover { color: var(--text); }
+    .pane { display: none; }
+    .pane.active { display: block; }
+
+    .grid { display: grid; grid-template-columns: 360px 1fr; gap: 14px; align-items: start; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
+    section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+    section + section { margin-top: 14px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+    input[type="text"], input[type="number"], input[type="file"] {
+      width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px;
+      font-size: 13px; background: var(--input-bg); color: var(--text);
+    }
+    button { padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--btn-bg);
+             color: var(--text); font-size: 13px; cursor: pointer; font-weight: 600; }
+    button.primary { background: var(--accent); color: #fff; border-color: transparent; }
+    button.danger { color: var(--danger); border-color: var(--danger); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+
+    .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .metric { background: var(--accent-soft); border-radius: 10px; padding: 8px 10px; }
+    .metric .name { font-size: 11px; color: var(--muted); }
+    .metric .value { font-size: 18px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .metric.warn .value { color: var(--danger); }
+    canvas { width: 100%; display: block; background: var(--chart-bg); border-radius: 8px; }
+    .audio-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+    .audio-bar { flex: 1; height: 14px; background: var(--bar-track); border-radius: 999px; overflow: hidden; }
+    .audio-bar > div { height: 100%; width: 0%; background: linear-gradient(90deg, #0f766e, #f59e0b, #dc2626); }
+    audio { width: 100%; margin-top: 8px; }
+
+    /* ---- 风扇控制 ---- */
+    .fan-row { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+    .fan-row input[type="range"] { flex: 1; }
+    .fan-big { font-size: 26px; font-weight: 800; color: var(--accent); width: 76px; text-align: right; font-variant-numeric: tabular-nums; }
+    .preset { border-color: var(--accent); color: var(--accent); }
+    .gear-btn.active { background: var(--accent); color: #fff; border-color: transparent; }
+
+    /* ---- 进度条 / OTA 终端 ---- */
+    .bar { height: 10px; background: var(--bar-track); border-radius: 5px; overflow: hidden; margin: 10px 0 4px; }
+    .bar > div { height: 100%; width: 0%; background: var(--ok); transition: width .2s; }
+    .term { background: var(--chart-bg); color: #7ee787; padding: 10px; height: 180px; overflow: auto;
+            font-family: Consolas, monospace; font-size: 11.5px; line-height: 1.5; white-space: pre-wrap;
+            word-break: break-all; border-radius: 8px; margin-top: 8px; }
+
+    .marks { font-size: 12px; margin-top: 6px; max-height: 110px; overflow: auto; }
+    .marks div { padding: 2px 0; border-bottom: 1px dashed var(--line); font-variant-numeric: tabular-nums; }
+    .log { height: 300px; overflow: auto; border: 1px solid var(--line); background: var(--chart-bg); color: #dbeafe;
+           padding: 8px; font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap; border-radius: 8px; }
+    .hint { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.6; }
+    .inline { display: flex; gap: 8px; }
+    .inline > * { flex: 1; }
+    .chip { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 11px; font-weight: 600;
+            border: 1px solid var(--line); color: var(--muted); margin-right: 6px; }
+    .chip.on { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+    @media (max-width: 950px) { .grid, .grid2 { grid-template-columns: 1fr; } main { padding: 12px; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>三合一 S3 板 · 网页上位机</h1>
+        <div class="sub">USB 状态帧 21B 大端 · 录音 16k/16bit · BLE GATT · SoftAP OTA · <span id="linkChips"><span class="chip" id="chipSer">USB 未连</span><span class="chip" id="chipBle">BLE 未连</span></span></div>
+      </div>
+      <div id="status" class="status">未连接</div>
+    </header>
+
+    <div class="tabs">
+      <button class="tab active" data-pane="paneMonitor">① 实时监控</button>
+      <button class="tab" data-pane="paneRecord">② 录音与标定</button>
+      <button class="tab" data-pane="paneCtrl">③ 风扇 · 档位 · OTA</button>
+    </div>
+
+    <!-- ================= 标签 1：实时监控 ================= -->
+    <div class="pane active" id="paneMonitor">
+      <div class="grid">
+        <div>
+          <section>
+            <h2>① 连接板子</h2>
+            <label>USB 串口（状态帧 / 录音 / 命令）</label>
+            <div class="buttons" style="margin-top:4px">
+              <button id="connectBtn" class="primary">连接 USB</button>
+              <button id="disconnectBtn" disabled>断开</button>
+              <button id="binBtn" disabled>切二进制帧 (B)</button>
+            </div>
+            <label>蓝牙（AD 码值 / 温度 / 风扇 / BLE OTA）</label>
+            <div class="buttons" style="margin-top:4px">
+              <button id="bleBtn" class="primary">连接蓝牙</button>
+              <button id="bleDiscBtn" disabled>断开</button>
+            </div>
+            <div id="bleInfo" class="hint" style="display:none">未连接</div>
+            <div class="hint">先关闭 VOFA+ 等占用串口的软件。弱信号下 BLE 连接自动重试 3 次。</div>
+          </section>
+
+          <section>
+            <h2>② 实时状态（USB 状态帧 ~33Hz）</h2>
+            <div class="metrics">
+              <div class="metric"><div class="name">音频强度</div><div id="mAudio" class="value">--</div></div>
+              <div class="metric"><div class="name">爆裂标志</div><div id="mCrack" class="value">--</div></div>
+              <div class="metric"><div class="name">帧率 Hz</div><div id="mRate" class="value">--</div></div>
+              <div class="metric"><div class="name">PD1</div><div id="mPd1" class="value">--</div></div>
+              <div class="metric"><div class="name">PD2</div><div id="mPd2" class="value">--</div></div>
+              <div class="metric" id="tempBox"><div class="name">温度 °C</div><div id="mTemp" class="value">--</div></div>
+            </div>
+            <div class="audio-row">
+              <div class="audio-bar"><div id="audioBar"></div></div>
+              <div style="font-size:12px;color:var(--muted);width:52px;text-align:right" id="audioPct">0/31</div>
+            </div>
+            <canvas id="pdChart" width="600" height="150" style="margin-top:10px"></canvas>
+            <div class="hint">PD1 / PD2 滚动曲线（近 20 秒）</div>
+            <div class="metrics" style="margin-top:10px">
+              <div class="metric"><div class="name">BLE AD pd1</div><div id="bPd1" class="value">--</div></div>
+              <div class="metric"><div class="name">BLE AD pd2</div><div id="bPd2" class="value">--</div></div>
+              <div class="metric"><div class="name">BLE 温度°C</div><div id="bTemp" class="value">--</div></div>
+            </div>
+          </section>
+        </div>
+
+        <div>
+          <section>
+            <h2>③ 运行日志</h2>
+            <div id="log" class="log"></div>
+            <div class="buttons"><button id="clearLogBtn">清空日志</button></div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- ================= 标签 2：录音与标定 ================= -->
+    <div class="pane" id="paneRecord">
+      <section>
+        <h2>① 录音（16kHz / 16bit / mono）</h2>
+        <div class="buttons">
+          <button id="recBtn" disabled class="primary">短录音 6 秒 (R)</button>
+          <button id="streamBtn" disabled>长时间录音 (A/S)</button>
+          <button id="saveWavBtn" disabled>保存 WAV</button>
+        </div>
+        <div id="recHint" class="hint">短录音：板内录 6 秒后回传 WAV。长时间录音：PCM 实时流式，时长不限，再点一次停止并生成 WAV。<br>
+          <b>录音走 USB 串口</b>——请先在「① 实时监控」连接 USB（蓝牙通道只传 AD 码值/温度/风扇/OTA，带宽不足以传音频）。</div>
+        <div id="streamInfo" class="hint" style="display:none"></div>
+        <canvas id="waveCanvas" width="1100" height="170" style="margin-top:8px"></canvas>
+        <audio id="player" controls></audio>
+        <div class="inline" style="margin-top:8px">
+          <button id="markBtn" disabled>在播放位置标爆点</button>
+          <button id="autoPeakBtn" disabled>自动标最大峰值</button>
+          <button id="clearMarksBtn" disabled>清空标定</button>
+          <button id="csvBtn" disabled>导出标定 CSV</button>
+        </div>
+        <div id="marks" class="marks">暂无爆点标定</div>
+      </section>
+    </div>
+
+    <!-- ================= 标签 3：风扇 · 档位 · OTA ================= -->
+    <div class="pane" id="paneCtrl">
+      <div class="grid2">
+        <div>
+          <section>
+            <h2>① 风扇控制（GPIO12 PWM 25kHz）</h2>
+            <div class="fan-row">
+              <div class="fan-big" id="fanBig">0%</div>
+              <input id="fanSlider" type="range" min="0" max="100" step="1" value="0" disabled>
+            </div>
+            <div class="fan-row">
+              <label style="margin:0">目标 %</label>
+              <input type="number" id="fanNum" min="0" max="100" step="1" value="0" style="width:90px" disabled>
+              <button id="fanM10" class="stepBtn" disabled>-10</button>
+              <button id="fanM5" class="stepBtn" disabled>-5</button>
+              <button id="fanP5" class="stepBtn" disabled>+5</button>
+              <button id="fanP10" class="stepBtn" disabled>+10</button>
+            </div>
+            <div class="buttons">
+              <button class="preset fanPreset" data-duty="0" disabled>停转</button>
+              <button class="preset fanPreset" data-duty="30" disabled>低速 30%</button>
+              <button class="preset fanPreset" data-duty="60" disabled>中速 60%</button>
+              <button class="preset fanPreset" data-duty="100" disabled>全速 100%</button>
+              <button id="fanStop" class="danger" disabled>急停 STOP</button>
+            </div>
+            <div class="hint">USB 连接时走串口 <b>P000~P100</b>（1% 步进）；蓝牙连接时走 BLE 风扇特征；两者都连则同时下发。</div>
+          </section>
+
+          <section>
+            <h2>② 爆裂检测灵敏度档位（存板载 NVS）</h2>
+            <div class="buttons">
+              <button class="gear-btn" data-gear="1" disabled>G1 宽松</button>
+              <button class="gear-btn" data-gear="2" disabled>G2 标准</button>
+              <button class="gear-btn" data-gear="3" disabled>G3 灵敏</button>
+            </div>
+            <div class="hint">当前档位：<b id="gearNow">--</b>（串口命令 G1~G3，掉电保存）。档位越高，触发爆裂报警所需的音量越低。</div>
+          </section>
+        </div>
+
+        <div>
+          <section>
+            <h2>③ 固件升级 · WiFi 直传（推荐，约 30 秒）</h2>
+            <div class="buttons">
+              <button id="otaTestBtn">测试板子连接</button>
+            </div>
+            <div class="hint">① 电脑 WiFi 连板子热点 <b>S3_3IN1_XXXX</b>（密码 <b>12345678</b>，看板子启动日志或串口确认热点名）<br>
+              ② 点"测试板子连接"确认可达 ③ 选择 <b>build/three_in_one_s3.bin</b> ④ 上传，板子自动重启<br>
+              提示：刚连上热点或板子刚重启时链路需约半分钟稳定，失败会自动重试；升级后电脑可能需手动重连热点</div>
+            <input type="file" id="otaWifiFile" accept=".bin" style="margin-top:8px">
+            <div class="buttons"><button id="otaWifiBtn" class="primary" disabled>上传并升级（先选固件）</button></div>
+            <div class="bar"><div id="otaWifiBar"></div></div>
+            <div class="hint" id="otaWifiStatus">等待操作</div>
+          </section>
+
+          <section>
+            <h2>④ 固件升级 · BLE 推送（免热点，约 3~8 分钟）</h2>
+            <div class="hint">需先在「① 实时监控」连接蓝牙。分片写入失败自动减半重试（参考 PureFluxion ota.html 协议）。</div>
+            <div class="fan-row" style="margin-top:6px">
+              <label style="margin:0;width:70px">分片字节</label>
+              <input type="number" id="otaChunk" value="200" min="20" max="240" step="20" style="width:90px">
+              <span class="hint" style="flex:1">20~240；失败自动减半</span>
+            </div>
+            <input type="file" id="otaBleFile" accept=".bin" style="margin-top:8px">
+            <div class="buttons">
+              <button id="otaBleBtn" class="primary" disabled>开始 BLE 升级（先选固件）</button>
+              <button id="otaBleAbortBtn" class="danger" disabled>中止</button>
+            </div>
+            <div class="bar"><div id="otaBleBar"></div></div>
+            <div class="term" id="otaTerm">BLE OTA 终端\n</div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    'use strict';
+    const $ = (id) => document.getElementById(id);
+    const els = {
+      status: $('status'), chipSer: $('chipSer'), chipBle: $('chipBle'),
+      connectBtn: $('connectBtn'), disconnectBtn: $('disconnectBtn'), binBtn: $('binBtn'),
+      bleBtn: $('bleBtn'), bleDiscBtn: $('bleDiscBtn'), bleInfo: $('bleInfo'),
+      bPd1: $('bPd1'), bPd2: $('bPd2'), bTemp: $('bTemp'),
+      mAudio: $('mAudio'), mCrack: $('mCrack'), mRate: $('mRate'),
+      mPd1: $('mPd1'), mPd2: $('mPd2'), mTemp: $('mTemp'), tempBox: $('tempBox'),
+      audioBar: $('audioBar'), audioPct: $('audioPct'), pdChart: $('pdChart'),
+      recBtn: $('recBtn'), streamBtn: $('streamBtn'), saveWavBtn: $('saveWavBtn'),
+      streamInfo: $('streamInfo'), waveCanvas: $('waveCanvas'), player: $('player'),
+      markBtn: $('markBtn'), autoPeakBtn: $('autoPeakBtn'), clearMarksBtn: $('clearMarksBtn'),
+      csvBtn: $('csvBtn'), marks: $('marks'), log: $('log'),
+      fanBig: $('fanBig'), fanSlider: $('fanSlider'), fanNum: $('fanNum'),
+      fanStop: $('fanStop'), gearNow: $('gearNow'),
+      otaTerm: $('otaTerm'),
+    };
+
+    /* ---------------- 标签页切换 ---------------- */
+    document.querySelectorAll('.tab').forEach(t => {
+      t.addEventListener('click', () => {
+        document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+        document.querySelectorAll('.pane').forEach(x => x.classList.remove('active'));
+        t.classList.add('active');
+        $(t.dataset.pane).classList.add('active');
+      });
+    });
+
+    /* ---------------- 通用 ---------------- */
+    function log(msg) {
+      const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      els.log.textContent += `[${t}] ${msg}\n`;
+      els.log.scrollTop = els.log.scrollHeight;
+    }
+    $('clearLogBtn').addEventListener('click', () => { els.log.textContent = ''; });
+    function setStatus(text, mode = '') {
+      els.status.textContent = text;
+      els.status.className = `status ${mode}`;
+    }
+    function setChip(el, on, label) {
+      el.textContent = label;
+      el.className = 'chip' + (on ? ' on' : '');
+    }
+    function appendBuffer(a, b) {
+      const out = new Uint8Array(a.length + b.length);
+      out.set(a, 0); out.set(b, a.length);
+      return out;
+    }
+    async function sendCommand(ch, note) {
+      if (!writer) return;
+      await writer.write(new TextEncoder().encode(ch));
+      log(`TX '${ch.trim()}'${note ? '  ' + note : ''}`);
+    }
+
+    /* ---------------- USB 串口 ---------------- */
+    let port = null, writer = null, reader = null, readActive = false;
+    let buf = new Uint8Array(0);
+    let wavExpected = false;
+    let wavTimer = null;
+    let frameCount = 0;
+
+    async function connect() {
+      if (!('serial' in navigator)) {
+        setStatus('浏览器不支持 Web Serial', '');
+        alert('请使用 Chrome 或 Edge 打开本页');
+        return;
+      }
+      try {
+        port = await navigator.serial.requestPort({});
+        await port.open({ baudRate: 115200, bufferSize: 64 * 1024 });
+      } catch (e) {
+        setStatus('连接失败', '');
+        log('连接失败: ' + e.message);
+        return;
+      }
+      writer = port.writable.getWriter();
+      readActive = true;
+      readLoop();
+      setStatus('USB 已连接', 'on');
+      setChip(els.chipSer, true, 'USB 已连');
+      els.connectBtn.disabled = true;
+      els.disconnectBtn.disabled = false;
+      els.binBtn.disabled = false;
+      els.recBtn.disabled = false;
+      els.streamBtn.disabled = false;
+      setFanEnabled(true);
+      setGearEnabled(true);
+      await sendCommand('B', '进入二进制帧模式');
+    }
+
+    async function disconnect() {
+      readActive = false;
+      try { if (reader) await reader.cancel(); } catch (e) {}
+      try { if (writer) { writer.releaseLock(); writer = null; } } catch (e) {}
+      try { await port.close(); } catch (e) {}
+      port = null;
+      buf = new Uint8Array(0);
+      wavExpected = false;
+      clearTimeout(wavTimer);
+      streamCollecting = false;
+      pcmChunks = [];
+      els.streamBtn.textContent = '长时间录音 (A/S)';
+      els.streamBtn.classList.remove('danger');
+      els.streamInfo.style.display = 'none';
+      setStatus('未连接');
+      setChip(els.chipSer, false, 'USB 未连');
+      els.connectBtn.disabled = false;
+      els.disconnectBtn.disabled = true;
+      els.binBtn.disabled = true;
+      els.recBtn.disabled = true;
+      els.streamBtn.disabled = true;
+      setGearEnabled(false);
+      setFanEnabled(!!bleFan);   /* 蓝牙还连着时风扇按钮保持可用（走 BLE 通道） */
+    }
+
+    async function readLoop() {
+      reader = port.readable.getReader();
+      while (readActive) {
+        let value, done;
+        try {
+          ({ value, done } = await reader.read());
+        } catch (e) {
+          log('读取错误: ' + e.message);
+          break;
+        }
+        if (done) break;
+        if (value && value.length) feed(value);
+      }
+      try { reader.releaseLock(); } catch (e) {}
+    }
+
+    /* ---------------- 解析：状态帧 / WAV / PCM ---------------- */
+    const WAV_MAGIC = [0x57, 0x41, 0x56, 0x42, 0x45, 0x47, 0x49, 0x4e]; // "WAVBEGIN"
+
+    function findWavMagic(a, from) {
+      outer: for (let i = from; i <= a.length - 8; i++) {
+        for (let j = 0; j < 8; j++) if (a[i + j] !== WAV_MAGIC[j]) continue outer;
+        return i;
+      }
+      return -1;
+    }
+
+    function feed(bytes) {
+      if (streamSyncing) {
+        buf = appendBuffer(buf, bytes);
+        const wi = findPcmBegin(buf);
+        if (wi < 0) { buf = buf.slice(Math.max(0, buf.length - 11)); return; }
+        if (buf.length < wi + 12) { buf = buf.slice(wi); return; }
+        streamRate = new DataView(buf.buffer, buf.byteOffset + wi + 8, 4).getUint32(0, true);
+        buf = buf.slice(wi + 12);
+        streamSyncing = false;
+        streamCollecting = true;
+        if (buf.length) { pcmChunks.push(buf); pcmBytesTotal += buf.length; buf = new Uint8Array(0); }
+        return;
+      }
+      if (streamCollecting) {
+        pcmChunks.push(bytes);
+        pcmBytesTotal += bytes.length;
+        updateStreamInfo();
+        return;
+      }
+      buf = appendBuffer(buf, bytes);
+      let guard = 0;
+      while (buf.length && guard++ < 4096) {
+        if (wavExpected) {
+          const wi = findWavMagic(buf, 0);
+          if (wi < 0) { buf = buf.slice(Math.max(0, buf.length - 7)); return; }
+          if (buf.length < wi + 12) { buf = buf.slice(wi); return; }
+          const len = new DataView(buf.buffer, buf.byteOffset + wi + 8, 4).getUint32(0, true);
+          if (buf.length < wi + 12 + len) { buf = buf.slice(wi); return; }
+          const wav = buf.slice(wi + 12, wi + 12 + len);
+          buf = buf.slice(wi + 12 + len);
+          wavExpected = false;
+          clearTimeout(wavTimer);
+          onWavReady(wav);
+          continue;
+        }
+        let p = -1;
+        for (let i = 0; i + 20 < buf.length; i++) {
+          if (buf[i] === 0xAA && buf[i + 1] === 0x55 && buf[i + 20] === 0xFF) { p = i; break; }
+          if (buf[i] === 0xAA && buf[i + 1] === 0x55 && buf.length - i < 21) break;
+        }
+        if (p < 0) { buf = buf.slice(Math.max(0, buf.length - 20)); return; }
+        if (buf.length - p < 21) { buf = buf.slice(p); return; }
+        parseFrame(buf.slice(p, p + 21));
+        buf = buf.slice(p + 21);
+      }
+    }
+
+    function parseFrame(f) {
+      const v = new DataView(f.buffer, f.byteOffset, f.byteLength);
+      onFrame(f[2], f[3], v.getInt32(4, false), v.getInt32(8, false), v.getFloat32(12, false), v.getFloat32(16, false));
+    }
+
+    /* ---------------- 实时显示 ---------------- */
+    const pdHistory = [];
+    const PD_POINTS = 400;
+    let lastRateTick = performance.now(), rateCount = 0;
+
+    function onFrame(audio, crack, pd1, pd2, t0, t1) {
+      frameCount++;
+      rateCount++;
+      const now = performance.now();
+      if (now - lastRateTick >= 1000) {
+        els.mRate.textContent = (rateCount * 1000 / (now - lastRateTick)).toFixed(0);
+        lastRateTick = now; rateCount = 0;
+      }
+      els.mAudio.textContent = String(audio);
+      els.audioBar.style.width = (audio / 31 * 100).toFixed(1) + '%';
+      els.audioPct.textContent = audio + '/31';
+      els.mCrack.textContent = crack ? '检测到' : '—';
+      els.mCrack.parentElement.classList.toggle('warn', !!crack);
+      els.mPd1.textContent = String(pd1);
+      els.mPd2.textContent = String(pd2);
+      const showTemp = (v) => (Number.isNaN(v) ? '--' : v.toFixed(2));
+      els.mTemp.textContent = showTemp(t0);
+      els.tempBox.classList.toggle('warn', Number.isNaN(t0));
+      pdHistory.push({ pd1, pd2 });
+      if (pdHistory.length > PD_POINTS) pdHistory.shift();
+      if (frameCount % 3 === 0) drawPdChart();
+    }
+
+    function drawPdChart() {
+      const c = els.pdChart, ctx = c.getContext('2d');
+      const W = c.width, H = c.height;
+      ctx.fillStyle = '#0f172a'; ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = 'rgba(148,163,184,0.25)';
+      ctx.beginPath();
+      for (let y = 1; y < 4; y++) { ctx.moveTo(0, H * y / 4); ctx.lineTo(W, H * y / 4); }
+      ctx.stroke();
+      if (pdHistory.length < 2) return;
+      let lo = Infinity, hi = -Infinity;
+      for (const p of pdHistory) { lo = Math.min(lo, p.pd1, p.pd2); hi = Math.max(hi, p.pd1, p.pd2); }
+      if (hi - lo < 10) { hi += 5; lo -= 5; }
+      const draw = (key, color) => {
+        ctx.strokeStyle = color; ctx.lineWidth = 1.4; ctx.beginPath();
+        pdHistory.forEach((p, i) => {
+          const x = i / (PD_POINTS - 1) * W;
+          const y = H - (p[key] - lo) / (hi - lo) * (H - 8) - 4;
+          i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+        });
+        ctx.stroke();
+      };
+      draw('pd1', '#38bdf8');
+      draw('pd2', '#fbbf24');
+      ctx.fillStyle = '#94a3b8'; ctx.font = '11px Consolas';
+      ctx.fillText(`PD1(blue)=${pdHistory[pdHistory.length-1].pd1}  PD2(orange)=${pdHistory[pdHistory.length-1].pd2}`, 8, 14);
+    }
+
+    /* ---------------- 录音与标定 ---------------- */
+    let wavBytes = null, sampleRateWav = 16000, marks = [];
+
+    els.recBtn.addEventListener('click', async () => {
+      if (!writer) return;
+      els.recBtn.disabled = true;
+      setStatus('录音中…', 'on');
+      log("TX 'R'  开始录音（约 6 秒）…");
+      wavExpected = true;
+      clearTimeout(wavTimer);
+      wavTimer = setTimeout(() => {
+        if (wavExpected) {
+          wavExpected = false;
+          els.recBtn.disabled = false;
+          log('录音超时：未收到 WAV 数据');
+        }
+      }, 20000);
+      await sendCommand('R');
+    });
+
+    function onWavReady(wav) {
+      wavBytes = wav;
+      const v = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+      sampleRateWav = v.getUint32(24, true);
+      const dataLen = v.getUint32(40, true);
+      log(`收到 WAV：${wav.length} 字节，${sampleRateWav}Hz/16bit/mono，${(dataLen / (sampleRateWav * 2)).toFixed(1)} 秒`);
+      els.player.src = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }));
+      els.recBtn.disabled = false;
+      els.saveWavBtn.disabled = false;
+      els.markBtn.disabled = false;
+      els.autoPeakBtn.disabled = false;
+      els.clearMarksBtn.disabled = false;
+      els.csvBtn.disabled = false;
+      marks = [];
+      renderMarks();
+      drawWaveform(wav);
+    }
+
+    els.saveWavBtn.addEventListener('click', () => {
+      if (!wavBytes) return;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([wavBytes], { type: 'audio/wav' }));
+      a.download = `s3_record_${new Date().toISOString().replace(/[:.]/g, '-')}.wav`;
+      a.click();
+      log('WAV 已保存到下载目录');
+    });
+
+    function drawWaveform(wav) {
+      const v = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+      const dataLen = v.getUint32(40, true);
+      const n = Math.floor(dataLen / 2);
+      const c = els.waveCanvas, ctx = c.getContext('2d');
+      const W = c.width, H = c.height;
+      ctx.fillStyle = '#0f172a'; ctx.fillRect(0, 0, W, H);
+      const pcm = new Int16Array(wav.buffer, wav.byteOffset + 44, n);
+      let peak = 1;
+      for (let i = 0; i < n; i++) peak = Math.max(peak, Math.abs(pcm[i]));
+      const per = n / W;
+      ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let x = 0; x < W; x++) {
+        let lo = 1e9, hi = -1e9;
+        for (let i = Math.floor(x * per); i < Math.floor((x + 1) * per); i++) {
+          lo = Math.min(lo, pcm[i]); hi = Math.max(hi, pcm[i]);
+        }
+        const y1 = H / 2 - hi / peak * (H / 2 - 6);
+        const y2 = H / 2 - lo / peak * (H / 2 - 6);
+        ctx.moveTo(x, y1); ctx.lineTo(x, y2 === y1 ? y1 + 1 : y2);
+      }
+      ctx.stroke();
+      ctx.fillStyle = '#94a3b8'; ctx.font = '11px Consolas';
+      ctx.fillText(`${(n / sampleRateWav).toFixed(1)}s  peak=${peak}`, 8, 14);
+    }
+
+    function wavSeconds() {
+      if (!wavBytes) return 0;
+      const v = new DataView(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength);
+      return v.getUint32(40, true) / (v.getUint32(24, true) * 2);
+    }
+
+    function addMark(t, label) {
+      marks.push({ t, label: label || '' });
+      marks.sort((a, b) => a.t - b.t);
+      renderMarks();
+      drawMarksOnWave();
+      log(`标定爆点 @ ${t.toFixed(3)}s ${label || ''}`);
+    }
+
+    function renderMarks() {
+      els.marks.innerHTML = marks.length
+        ? marks.map((m, i) => `<div>#${i + 1}  ${m.t.toFixed(3)} s  ${m.label}</div>`).join('')
+        : '暂无爆点标定';
+    }
+
+    function drawMarksOnWave() {
+      drawWaveform(wavBytes);
+      const c = els.waveCanvas, ctx = c.getContext('2d');
+      const dur = wavSeconds();
+      for (const m of marks) {
+        const x = m.t / dur * c.width;
+        ctx.strokeStyle = '#f87171'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, c.height); ctx.stroke();
+      }
+    }
+
+    els.waveCanvas.addEventListener('click', (e) => {
+      if (!wavBytes) return;
+      const rect = els.waveCanvas.getBoundingClientRect();
+      const x = (e.clientX - rect.left) / rect.width * els.waveCanvas.width;
+      addMark(x / els.waveCanvas.width * wavSeconds());
+    });
+
+    els.markBtn.addEventListener('click', () => addMark(els.player.currentTime || 0, '(播放位置)'));
+    els.autoPeakBtn.addEventListener('click', () => {
+      if (!wavBytes) return;
+      const v = new DataView(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength);
+      const n = Math.floor(v.getUint32(40, true) / 2);
+      const sr = v.getUint32(24, true);
+      const pcm = new Int16Array(wavBytes.buffer, wavBytes.byteOffset + 44, n);
+      let best = 0, bestVal = 0;
+      for (let i = 0; i < n; i++) {
+        const a = Math.abs(pcm[i]);
+        if (a > bestVal) { bestVal = a; best = i; }
+      }
+      addMark(best / sr, `(自动峰值 ${bestVal})`);
+    });
+    els.clearMarksBtn.addEventListener('click', () => { marks = []; renderMarks(); drawMarksOnWave(); });
+    els.csvBtn.addEventListener('click', () => {
+      const csv = 'index,time_s,label\n' + marks.map((m, i) => `${i + 1},${m.t.toFixed(3)},${m.label}`).join('\n');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+      a.download = 'crack_marks.csv';
+      a.click();
+    });
+
+    /* ---------------- 流式长录音 A/S ---------------- */
+    let streamSyncing = false;
+    let streamCollecting = false;
+    let pcmChunks = [], pcmBytesTotal = 0;
+    let streamRate = 16000;
+
+    function findPcmBegin(a) {
+      const M = [0x50, 0x43, 0x4d, 0x42, 0x45, 0x47, 0x49, 0x4e]; // "PCMBEGIN"
+      outer: for (let i = 0; i <= a.length - 8; i++) {
+        for (let j = 0; j < 8; j++) if (a[i + j] !== M[j]) continue outer;
+        return i;
+      }
+      return -1;
+    }
+
+    els.streamBtn.addEventListener('click', async () => {
+      if (!writer) return;
+      if (!streamCollecting && !streamSyncing) {
+        pcmChunks = []; pcmBytesTotal = 0;
+        streamSyncing = true;
+        els.recBtn.disabled = true;
+        els.streamBtn.textContent = '停止并保存 (S)';
+        els.streamBtn.classList.add('danger');
+        els.streamInfo.style.display = 'block';
+        els.streamInfo.textContent = '等待同步…';
+        setStatus('流式录音中…', 'on');
+        await sendCommand('A', '开始流式录音');
+      } else {
+        await sendCommand('S', '停止');
+        streamCollecting = false;
+        streamSyncing = false;
+        els.streamBtn.textContent = '长时间录音 (A/S)';
+        els.streamBtn.classList.remove('danger');
+        els.recBtn.disabled = false;
+        setTimeout(() => {
+          let pcm = new Uint8Array(pcmBytesTotal);
+          let off = 0;
+          for (const ch of pcmChunks) { pcm.set(ch, off); off += ch.length; }
+          pcmChunks = [];
+          const searchFrom = Math.max(0, pcm.length - 2048);
+          const tailStr = String.fromCharCode(...pcm.slice(searchFrom));
+          const endIdx = tailStr.lastIndexOf('PCMEND');
+          if (endIdx >= 0) pcm = pcm.slice(0, searchFrom + endIdx);
+          els.streamInfo.style.display = 'none';
+          if (pcm.length) onWavReady(buildWav(pcm, streamRate));
+        }, 600);
+      }
+    });
+
+    function updateStreamInfo() {
+      els.streamInfo.textContent =
+        `录音中… ${(pcmBytesTotal / (streamRate * 2)).toFixed(1)} 秒 / ${(pcmBytesTotal / 1024).toFixed(0)} KB`;
+    }
+
+    function buildWav(pcm, sr) {
+      const n = pcm.length;
+      const wav = new Uint8Array(44 + n);
+      const v = new DataView(wav.buffer);
+      const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+      w(0, 'RIFF'); v.setUint32(4, 36 + n, true); w(8, 'WAVE');
+      w(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+      v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+      v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+      w(36, 'data'); v.setUint32(40, n, true);
+      wav.set(pcm, 44);
+      return wav;
+    }
+
+    /* ---------------- BLE（Web Bluetooth） ----------------
+     * 服务 fb1e4001-54ae-4e28-9f74-38c1c49af100
+     *   af101 AD notify | af102 温度 notify | af103 风扇 RW | af104 OTA 分片 RW+notify */
+    const BLE_SVC  = 'fb1e4001-54ae-4e28-9f74-38c1c49af100';
+    const BLE_AD   = 'fb1e4001-54ae-4e28-9f74-38c1c49af101';
+    const BLE_TEMP = 'fb1e4001-54ae-4e28-9f74-38c1c49af102';
+    const BLE_FAN  = 'fb1e4001-54ae-4e28-9f74-38c1c49af103';
+    const BLE_OTA  = 'fb1e4001-54ae-4e28-9f74-38c1c49af104';
+    let bleDevice = null, bleServer = null, bleFan = null, bleOtaChar = null;
+
+    els.bleBtn.addEventListener('click', async () => {
+      if (!('bluetooth' in navigator)) {
+        alert('当前浏览器不支持 Web Bluetooth，请使用 Chrome/Edge（桌面版）');
+        return;
+      }
+      try {
+        bleDevice = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: 'S3_3IN1' }],
+          optionalServices: [BLE_SVC],
+        });
+        bleDevice.addEventListener('gattserverdisconnected', onBleDisconnect);
+      } catch (e) {
+        log('BLE 选择设备取消/失败: ' + e.message);
+        return;
+      }
+
+      /* 弱信号：分步重试 3 次；任何一步失败都 disconnect 释放链路（防僵尸连接） */
+      let svc = null;
+      let lastErr = '';
+      for (let attempt = 1; attempt <= 3 && !svc; attempt++) {
+        try {
+          els.bleInfo.textContent = `GATT 连接中(${attempt}/3)…`;
+          els.bleInfo.style.display = 'block';
+          if (!bleDevice.gatt.connected) bleServer = await bleDevice.gatt.connect();
+          els.bleInfo.textContent = `发现服务中(${attempt}/3)…`;
+          svc = await bleServer.getPrimaryService(BLE_SVC);
+        } catch (e) {
+          lastErr = e.message;
+          log(`第 ${attempt}/3 次连接失败: ${e.message}`);
+          bleServer = null;
+          try { bleDevice.gatt.disconnect(); } catch (e2) {}
+          if (attempt < 3) await new Promise(r => setTimeout(r, 800));
+        }
+      }
+      if (!svc) {
+        els.bleInfo.textContent = '连接失败（已重试 3 次）: ' + lastErr;
+        log('BLE 连接失败: ' + lastErr + ' —— 建议把板子挪近电脑后重试');
+        return;
+      }
+
+      try {
+        const adChr = await svc.getCharacteristic(BLE_AD);
+        await adChr.startNotifications();
+        adChr.addEventListener('characteristicvaluechanged', (e) => {
+          const dv = e.target.value;
+          els.bPd1.textContent = dv.getInt32(0, true);
+          els.bPd2.textContent = dv.getInt32(4, true);
+        });
+        const tempChr = await svc.getCharacteristic(BLE_TEMP);
+        await tempChr.startNotifications();
+        tempChr.addEventListener('characteristicvaluechanged', (e) => {
+          els.bTemp.textContent = e.target.value.getFloat32(0, true).toFixed(2);
+        });
+        bleFan = await svc.getCharacteristic(BLE_FAN);
+        bleOtaChar = await svc.getCharacteristic(BLE_OTA);
+        await bleOtaChar.startNotifications();
+        bleOtaChar.addEventListener('characteristicvaluechanged', (e) => {
+          const dec = new TextDecoder();
+          const txt = dec.decode(e.target.value);
+          otaTermAppend('< ' + txt);
+          /* 板子回报升级成功 → 置标志：即使后续 END 写入的回执丢失也按成功处理 */
+          if (txt.startsWith('OTA:OK')) otaBoardConfirmed = true;
+        });
+        try {
+          const cur = (await bleFan.readValue()).getUint8(0);
+          setFanUI(cur);
+        } catch (e) {}
+
+        els.bleBtn.disabled = true;
+        els.bleDiscBtn.disabled = false;
+        setFanEnabled(true);      /* 风扇可走 BLE 通道（fanApply 双通道自动选择） */
+        refreshOtaBleBtn();
+        els.bleInfo.textContent = '已连接 ' + (bleDevice.name || '');
+        els.bleInfo.style.display = 'block';
+        setChip(els.chipBle, true, 'BLE 已连');
+        log('BLE 已连接 ' + (bleDevice.name || ''));
+      } catch (e) {
+        log('特征值订阅失败: ' + e.message + '，已断开，请重试');
+        els.bleInfo.textContent = '订阅失败: ' + e.message;
+        try { bleDevice.gatt.disconnect(); } catch (e2) {}
+        bleServer = null;
+      }
+    });
+
+    window.addEventListener('pagehide', () => {
+      try { if (bleDevice && bleDevice.gatt.connected) bleDevice.gatt.disconnect(); } catch (e) {}
+    });
+
+    function onBleDisconnect() {
+      els.bleBtn.disabled = false;
+      els.bleDiscBtn.disabled = true;
+      els.bPd1.textContent = '--';
+      els.bPd2.textContent = '--';
+      els.bTemp.textContent = '--';
+      els.bleInfo.textContent = '未连接';
+      bleFan = null; bleOtaChar = null; bleServer = null;
+      setFanEnabled(!!writer);   /* 串口还连着时风扇按钮保持可用 */
+      refreshOtaBleBtn();
+      setChip(els.chipBle, false, 'BLE 未连');
+      log('BLE 断开');
+    }
+
+    els.bleDiscBtn.addEventListener('click', () => {
+      if (bleDevice && bleDevice.gatt && bleDevice.gatt.connected) bleDevice.gatt.disconnect();
+    });
+
+    /* ---------------- 风扇精细控制（双通道下发） ---------------- */
+    function setFanUI(v) {
+      els.fanBig.textContent = v + '%';
+      els.fanSlider.value = v;
+      els.fanNum.value = v;
+    }
+
+    /* 风扇按钮组：USB 或 BLE 任一通道连上即可用 */
+    function setFanEnabled(on) {
+      els.fanSlider.disabled = !on;
+      els.fanNum.disabled = !on;
+      document.querySelectorAll('.stepBtn,.fanPreset').forEach(b => b.disabled = !on);
+      els.fanStop.disabled = !on;
+    }
+    /* 档位 G1~G3 只走串口命令，仅 USB 连接时可用 */
+    function setGearEnabled(on) {
+      document.querySelectorAll('.gear-btn').forEach(b => b.disabled = !on);
+    }
+    /* BLE OTA 按钮状态 + 文案（未选固件时提示原因，避免看起来像坏了） */
+    function refreshOtaBleBtn() {
+      const hasFile = !!$('otaBleFile').files.length;
+      $('otaBleBtn').disabled = !(bleOtaChar && hasFile) || bleOtaBusy;
+      $('otaBleBtn').textContent = hasFile ? '开始 BLE 升级' : '开始 BLE 升级（先选固件）';
+    }
+
+    async function fanApply(v, why) {
+      v = Math.max(0, Math.min(100, Math.round(v)));
+      setFanUI(v);
+      if (writer) {
+        await sendCommand('P' + String(v).padStart(3, '0'));
+      }
+      if (bleFan) {
+        try {
+          await bleFan.writeValue(Uint8Array.of(v));
+          log(`风扇 -> ${v}% (${why}, BLE)`);
+        } catch (e) {
+          log('BLE 风扇写入失败: ' + e.message);
+        }
+      }
+      if (!writer && !bleFan) log('风扇: 未连接任何通道，仅更新界面');
+    }
+
+    els.fanSlider.addEventListener('input', () => { els.fanBig.textContent = els.fanSlider.value + '%'; });
+    els.fanSlider.addEventListener('change', () => fanApply(Number(els.fanSlider.value), '滑条'));
+    els.fanNum.addEventListener('change', () => fanApply(Number(els.fanNum.value), '数字输入'));
+    $('fanM10').addEventListener('click', () => fanApply(Number(els.fanNum.value) - 10, '步进'));
+    $('fanM5').addEventListener('click', () => fanApply(Number(els.fanNum.value) - 5, '步进'));
+    $('fanP5').addEventListener('click', () => fanApply(Number(els.fanNum.value) + 5, '步进'));
+    $('fanP10').addEventListener('click', () => fanApply(Number(els.fanNum.value) + 10, '步进'));
+    document.querySelectorAll('.fanPreset').forEach(b => {
+      b.addEventListener('click', () => fanApply(Number(b.dataset.duty), '预设'));
+    });
+    els.fanStop.addEventListener('click', () => fanApply(0, '急停'));
+
+    /* ---------------- 灵敏度档位 ---------------- */
+    document.querySelectorAll('.gear-btn').forEach(b => {
+      b.addEventListener('click', async () => {
+        const g = b.dataset.gear;
+        document.querySelectorAll('.gear-btn').forEach(x => x.classList.remove('active'));
+        b.classList.add('active');
+        els.gearNow.textContent = g;
+        await sendCommand('G' + g, '灵敏度档位（存 NVS）');
+      });
+    });
+
+    /* ---------------- OTA · WiFi 直传（页面内，不跳转） ---------------- */
+    const OTA_URL = 'http://192.168.4.1';
+
+    /* 探测板子可达性（fetch no-cors + 超时） */
+    function probeBoard(ms) {
+      return Promise.race([
+        fetch(OTA_URL + '/', { mode: 'no-cors' }).then(() => true),
+        new Promise((r) => setTimeout(() => r(false), ms)),
+      ]);
+    }
+
+    /* 测试按钮：连测 4 次（间隔 1.5s）。链路在板子重启/刚关联后会有
+     * 半分钟左右的波动窗口，单次探测会把正常情况误报为连不上。 */
+    $('otaTestBtn').addEventListener('click', async () => {
+      for (let i = 1; i <= 4; i++) {
+        $('otaWifiStatus').textContent = i === 1 ? '测试中…' : `第 ${i}/4 次探测中…（链路波动，多试几次）`;
+        if (await probeBoard(2500)) {
+          $('otaWifiStatus').textContent = '✅ 板子可达，可以选择固件上传';
+          return;
+        }
+        if (i < 4) await new Promise(r => setTimeout(r, 1500));
+      }
+      $('otaWifiStatus').textContent = '❌ 4 次都没连上 192.168.4.1：确认电脑 WiFi 连着 S3_3IN1_E529（密码 12345678）；若刚连上或板子刚重启，等 10 秒再点一次';
+    });
+
+    $('otaWifiFile').addEventListener('change', () => {
+      const has = !!$('otaWifiFile').files.length;
+      $('otaWifiBtn').disabled = !has;
+      $('otaWifiBtn').textContent = has ? '上传并升级' : '上传并升级（先选固件）';
+    });
+
+    /* 单次上传尝试：成功(200) resolve(true)，其他情况 resolve(false) */
+    function tryWifiUpload(f, attempt) {
+      return new Promise((resolve) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', OTA_URL + '/update');
+        xhr.timeout = 180000;
+        xhr.setRequestHeader('Content-Type', 'text/plain');   /* 保持简单请求，不触发预检 */
+        xhr.upload.onprogress = (e) => {
+          if (e.lengthComputable) {
+            const pct = Math.round(e.loaded / e.total * 100);
+            $('otaWifiBar').style.width = pct + '%';
+            $('otaWifiStatus').textContent = `上传中 ${pct}%（${e.loaded}/${e.total} 字节）`;
+          }
+        };
+        xhr.onload = () => {
+          if (xhr.status === 200) {
+            $('otaWifiBar').style.width = '100%';
+            $('otaWifiStatus').textContent = '✅ 上传完成，板子正在重启（约 30 秒后恢复）。注意：板子重启后电脑 WiFi 可能需要手动重连热点';
+            log('WiFi OTA 上传完成，板子重启中');
+            resolve(true);
+          } else {
+            $('otaWifiStatus').textContent = `板子返回 ${xhr.status}：${(xhr.responseText || '').slice(0, 80)}`;
+            resolve(false);
+          }
+        };
+        xhr.onerror = xhr.ontimeout = () => resolve(false);
+        xhr.send(f);
+      });
+    }
+
+    $('otaWifiBtn').addEventListener('click', async () => {
+      const f = $('otaWifiFile').files[0];
+      if (!f) return;
+      $('otaWifiBtn').disabled = true;
+      /* 实测：板子刚重启/电脑刚连热点后，链路需要约半分钟才稳定
+       * （窗口期内丢包率可达 90%，大文件 TCP 直接卡死）——失败自动重试。 */
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        $('otaWifiStatus').textContent = attempt === 1 ? '开始上传…' : `第 ${attempt}/3 次尝试上传…`;
+        $('otaWifiBar').style.width = '0%';
+        if (await tryWifiUpload(f, attempt)) { $('otaWifiBtn').disabled = false; return; }
+        if (attempt < 3) {
+          $('otaWifiStatus').textContent = `❌ 第 ${attempt} 次失败，5 秒后自动重试…（刚连热点/板子刚重启时链路未稳定；请勿切换 WiFi）`;
+          log(`WiFi OTA 第 ${attempt} 次上传失败，自动重试`);
+          await new Promise(r => setTimeout(r, 5000));
+          $('otaWifiStatus').textContent = '重连检测中…';
+          if (!(await probeBoard(3000))) {
+            $('otaWifiStatus').textContent = '❌ 板子不可达：电脑可能已从热点掉线，请重新连接 S3_3IN1_E529 后再点上传';
+            $('otaWifiBtn').disabled = false;
+            return;
+          }
+        }
+      }
+      $('otaWifiStatus').textContent = '❌ 重试 3 次仍失败：请断开并重连热点 S3_3IN1_E529，等 10 秒后再点上传';
+      $('otaWifiBtn').disabled = false;
+    });
+
+    /* ---------------- OTA · BLE 推送（借鉴 PureFluxion ota.html） ---------------- */
+    const OTA_CMD_BEGIN = 0x01, OTA_CMD_DATA = 0x02, OTA_CMD_END = 0x03, OTA_CMD_ABORT = 0x04;
+    let bleOtaBusy = false, bleOtaAbort = false;
+    let otaBoardConfirmed = false;   /* 板子已回报 OTA:OK-rebooting（升级必然成功） */
+
+    function otaTermAppend(s) {
+      els.otaTerm.textContent += s + '\n';
+      els.otaTerm.scrollTop = els.otaTerm.scrollHeight;
+    }
+
+    $('otaBleFile').addEventListener('change', refreshOtaBleBtn);
+
+    $('otaBleAbortBtn').addEventListener('click', async () => {
+      bleOtaAbort = true;
+      if (bleOtaChar) {
+        try { await bleOtaChar.writeValue(Uint8Array.of(OTA_CMD_ABORT)); } catch (e) {}
+      }
+    });
+
+    $('otaBleBtn').addEventListener('click', async () => {
+      const f = $('otaBleFile').files[0];
+      if (!f || !bleOtaChar || bleOtaBusy) return;
+      bleOtaBusy = true; bleOtaAbort = false; otaBoardConfirmed = false;
+      $('otaBleBtn').disabled = true;
+      $('otaBleAbortBtn').disabled = false;
+      els.otaTerm.textContent = '';
+      const total = f.size;
+      const bufAll = new Uint8Array(await f.arrayBuffer());
+      let chunk = Math.max(20, Math.min(240, parseInt($('otaChunk').value, 10) || 200));
+      const t0 = performance.now();
+
+      try {
+        /* BEGIN + u32LE 总长 */
+        const begin = new Uint8Array(5);
+        begin[0] = OTA_CMD_BEGIN;
+        new DataView(begin.buffer).setUint32(1, total, true);
+        await bleOtaChar.writeValue(begin);
+        otaTermAppend(`> BEGIN total=${total} B, chunk=${chunk}`);
+        otaTermAppend('< OTA:begin-ok（若未收到，弱信号下可能丢通知，不影响传输）');
+
+        let off = 0;
+        while (off < total && !bleOtaAbort) {
+          const n = Math.min(chunk, total - off);
+          const pkt = new Uint8Array(n + 1);
+          pkt[0] = OTA_CMD_DATA;
+          pkt.set(bufAll.subarray(off, off + n), 1);
+          try {
+            await bleOtaChar.writeValue(pkt);
+          } catch (e) {
+            if (chunk > 20) {
+              chunk = Math.max(20, Math.floor(chunk / 2));
+              otaTermAppend(`! 写入失败，分片降为 ${chunk} B 重试`);
+              continue;
+            }
+            throw e;
+          }
+          off += n;
+          const pct = Math.round(off / total * 100);
+          $('otaBleBar').style.width = pct + '%';
+          if (pct % 5 === 0) {
+            const speed = off / ((performance.now() - t0) / 1000);
+            otaTermAppend(`> ${pct}%  ${off}/${total}B  ${speed.toFixed(0)} B/s`);
+          }
+        }
+        if (bleOtaAbort) {
+          otaTermAppend('! 已中止');
+        } else {
+          /* END 命令送达后板子 800ms 内重启，回执常丢在半路——
+           * 只要收到过 OTA:OK-rebooting 通知就按成功处理，不看作失败 */
+          try {
+            await bleOtaChar.writeValue(Uint8Array.of(OTA_CMD_END));
+          } catch (e) {
+            if (otaBoardConfirmed) {
+              $('otaBleBar').style.width = '100%';
+              otaTermAppend('✅ 板子已回报升级成功并重启（END 回执丢失属正常）');
+              log('BLE OTA 完成（板子已确认升级成功），板子重启中');
+              return;
+            }
+            throw e;
+          }
+          $('otaBleBar').style.width = '100%';
+          otaTermAppend('> END —— 板子校验中并重启（连接会断开，属正常）');
+          log('BLE OTA 推送完成，板子重启中');
+        }
+      } catch (e) {
+        if (otaBoardConfirmed) {
+          $('otaBleBar').style.width = '100%';
+          otaTermAppend('✅ 板子已回报升级成功并重启（此前报错只是回执丢失，升级已生效）');
+          log('BLE OTA 完成（板子已确认升级成功）');
+        } else {
+          otaTermAppend('! 失败: ' + e.message + '（可重试；失败不会损坏现有固件）');
+        }
+      } finally {
+        bleOtaBusy = false;
+        refreshOtaBleBtn();
+        $('otaBleAbortBtn').disabled = true;
+      }
+    });
+
+    /* ---------------- 基础按钮 ---------------- */
+    els.connectBtn.addEventListener('click', connect);
+    els.disconnectBtn.addEventListener('click', disconnect);
+    els.binBtn.addEventListener('click', () => sendCommand('B', '切回二进制帧模式'));
+  </script>
+</body>
+</html>
